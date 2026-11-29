@@ -1,8 +1,12 @@
 import numpy as np
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
+from scipy.cluster.hierarchy import dendrogram, linkage
+from sklearn.cluster import AgglomerativeClustering, KMeans
 from sklearn.compose import ColumnTransformer
+from sklearn.decomposition import PCA
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     balanced_accuracy_score,
@@ -12,6 +16,7 @@ from sklearn.metrics import (
     precision_score,
     recall_score,
     roc_auc_score,
+    silhouette_score,
 )
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
@@ -24,6 +29,11 @@ RESULT_ORDER = {"W.L": ["W", "L"]}
 
 # Diverging scale for correlations: red (negative) -> gray 0 -> blue (positive).
 CORR_SCALE = [(0.0, "#ec4647"), (0.5, "#efefef"), (1.0, "#257de0")]
+
+# Slots 1-7 of the same categorical palette, one per cluster, in fixed order.
+CLUSTER_COLORS = [
+    "#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2",
+]
 
 NUMERIC_PREDICTORS = [
     "MIN", "PTS", "FGP", "TPP", "FTP", "REB", "AST", "STL", "BLK", "TOV", "PF",
@@ -103,6 +113,47 @@ def fit_model(penalty, C):
     """
     train = split_by_game(load_data())["train"]
     return build_model(penalty, C).fit(train[PREDICTORS], train[TARGET])
+
+
+def cluster_matrix(stats, standardize):
+    """The chosen stats for every team-game, raw or standardized.
+
+    Only box-score stats go in: W.L, PD and win are never offered, so the
+    clusters cannot be fit on the game result.
+    """
+    X = load_data()[list(stats)].to_numpy(dtype=float)
+    return StandardScaler().fit_transform(X) if standardize else X
+
+
+@st.cache_data
+def fit_clusters(stats, standardize, method, k):
+    """Group labels (0 to k-1) from K-means or Ward hierarchical clustering."""
+    X = cluster_matrix(stats, standardize)
+    if method == "K-means":
+        model = KMeans(n_clusters=k, n_init=10, random_state=SEED)
+    else:
+        model = AgglomerativeClustering(n_clusters=k, linkage="ward")
+    return model.fit_predict(X)
+
+
+@st.cache_data
+def kmeans_inertia(stats, standardize):
+    """K-means within-cluster sum of squares for K = 1 to 10, for the elbow plot."""
+    X = cluster_matrix(stats, standardize)
+    return pd.DataFrame({
+        "K": range(1, 11),
+        "inertia": [
+            KMeans(n_clusters=k, n_init=10, random_state=SEED).fit(X).inertia_
+            for k in range(1, 11)
+        ],
+    })
+
+
+@st.cache_data
+def ward_dendrogram(stats, standardize):
+    """Ward merge tree, truncated to the last 20 merges, as plot coordinates."""
+    tree = linkage(cluster_matrix(stats, standardize), method="ward")
+    return dendrogram(tree, truncate_mode="lastp", p=20, no_plot=True)
 
 
 df = load_data()
@@ -369,4 +420,132 @@ with tab_logistic:
 
 with tab_cluster:
     st.header("Clustering")
-    st.write("Placeholder: clustering analysis goes here.")
+    st.caption(
+        "Descriptive groups of team-games with similar stat lines. Win/loss is "
+        "never used to fit them (W.L, PD and win are not offered), and the "
+        "groups are not predictions of who wins."
+    )
+
+    c1, c2, c3 = st.columns(3)
+    method = c1.radio("Method", ["K-means", "Hierarchical (Ward)"], horizontal=True)
+    k = c2.slider("Number of groups (K)", 2, 7, 3)
+    standardize = c3.toggle(
+        "Standardize stats",
+        value=True,
+        help="On: each stat is rescaled to mean 0, SD 1, so all count equally. "
+        "Off: raw values, so stats with large spreads (like PTS) dominate.",
+    )
+    stats = st.multiselect(
+        "Stats to cluster on (2 to 6)",
+        STAT_COLS,
+        default=["PTS", "FGP", "REB", "AST"],
+        max_selections=6,
+    )
+
+    if len(stats) < 2:
+        st.info("Pick at least 2 stats to cluster on.")
+    else:
+        stats = tuple(stats)
+        scale_label = "standardized" if standardize else "raw"
+        X = cluster_matrix(stats, standardize)
+        labels = fit_clusters(stats, standardize, method, k)
+        groups = pd.Series(labels + 1).map(lambda g: f"Group {g}")
+        group_order = [f"Group {g}" for g in range(1, k + 1)]
+
+        st.metric(
+            f"Silhouette score ({method})",
+            f"{silhouette_score(X, labels):.3f}",
+            help="From -1 to 1. Higher means each team-game sits closer to its "
+            "own group than to the next nearest one.",
+        )
+        st.caption(f"Computed on the {scale_label} values the groups were fit on.")
+
+        left, right = st.columns(2)
+
+        with left:
+            st.subheader("Groups on the first two principal components")
+            pca = PCA(n_components=2).fit(X)
+            pcs = pca.transform(X)
+            share = pca.explained_variance_ratio_
+            st.caption(
+                f"PCA of the {len(stats)} chosen stats ({scale_label}). Together "
+                f"the two components explain {share.sum():.0%} of their variance."
+            )
+            points = df[["TEAM", "MATCHUP", *stats]].assign(
+                PC1=pcs[:, 0], PC2=pcs[:, 1], Group=groups
+            )
+            pca_chart = px.scatter(
+                points,
+                x="PC1",
+                y="PC2",
+                color="Group",
+                color_discrete_sequence=CLUSTER_COLORS,
+                category_orders={"Group": group_order},
+                hover_data=["TEAM", "MATCHUP", *stats],
+                labels={
+                    "PC1": f"PC1 ({share[0]:.0%} of variance)",
+                    "PC2": f"PC2 ({share[1]:.0%} of variance)",
+                },
+            )
+            pca_chart.update_traces(
+                marker=dict(size=8, opacity=0.6, line=dict(width=0.5, color="white"))
+            )
+            st.plotly_chart(pca_chart)
+
+        with right:
+            st.subheader("Group profiles")
+            st.caption("Size and the mean of each chosen stat, in original units.")
+            profiles = (
+                df[list(stats)]
+                .assign(Group=groups)
+                .groupby("Group")
+                .agg(Size=("Group", "size"), **{s: (s, "mean") for s in stats})
+                .reindex(group_order)
+            )
+            st.dataframe(profiles.round(1))
+
+        bottom_left, bottom_right = st.columns(2)
+
+        with bottom_left:
+            st.subheader("Elbow plot (K-means)")
+            st.caption(
+                "Within-group sum of squares for K = 1 to 10. A bend suggests "
+                "where extra groups stop paying off."
+            )
+            elbow = px.line(
+                kmeans_inertia(stats, standardize),
+                x="K",
+                y="inertia",
+                markers=True,
+                color_discrete_sequence=[CLUSTER_COLORS[0]],
+                labels={"inertia": "Within-group sum of squares"},
+            )
+            elbow.add_vline(x=k, line_dash="dot", line_color="gray")
+            elbow.update_xaxes(dtick=1)
+            st.plotly_chart(elbow)
+
+        with bottom_right:
+            st.subheader("Ward dendrogram (last 20 merges)")
+            st.caption(
+                "Each leaf is a branch of team-games; the number in parentheses "
+                "is how many it holds. Taller joins are less similar groups."
+            )
+            tree = ward_dendrogram(stats, standardize)
+            dendro = go.Figure()
+            for xs, ys in zip(tree["icoord"], tree["dcoord"]):
+                dendro.add_trace(
+                    go.Scatter(
+                        x=xs,
+                        y=ys,
+                        mode="lines",
+                        line=dict(color=CLUSTER_COLORS[0], width=2),
+                        hoverinfo="skip",
+                        showlegend=False,
+                    )
+                )
+            dendro.update_xaxes(
+                tickvals=[5 + 10 * i for i in range(len(tree["ivl"]))],
+                ticktext=tree["ivl"],
+            )
+            dendro.update_yaxes(title="Merge distance (Ward)")
+            st.plotly_chart(dendro)
