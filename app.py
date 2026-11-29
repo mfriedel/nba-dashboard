@@ -3,26 +3,9 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
-from scipy.cluster.hierarchy import dendrogram, linkage
-from sklearn.cluster import AgglomerativeClustering, KMeans
-from sklearn.compose import ColumnTransformer
-from sklearn.decomposition import PCA
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import (
-    balanced_accuracy_score,
-    confusion_matrix,
-    f1_score,
-    log_loss,
-    precision_score,
-    recall_score,
-    roc_auc_score,
-    roc_curve,
-    silhouette_score,
-)
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-DATA_PATH = "data/nba.csv"
+import modeling
+from modeling import NUMERIC_PREDICTORS, PREDICTORS, SEED, TARGET
 
 # Slots 1-2 of the validated categorical palette (blue / orange).
 RESULT_COLORS = {"W": "#257de0", "L": "#f47230"}
@@ -36,17 +19,6 @@ CLUSTER_COLORS = [
     "#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2",
 ]
 
-NUMERIC_PREDICTORS = [
-    "MIN", "PTS", "FGP", "TPP", "FTP", "REB", "AST", "STL", "BLK", "TOV", "PF",
-]
-CATEGORICAL_PREDICTORS = ["home_away"]
-PREDICTORS = NUMERIC_PREDICTORS + CATEGORICAL_PREDICTORS
-TARGET = "win"
-SEED = 42
-
-# Log-spaced C from 0.01 to 100, so each step is a constant ratio.
-C_VALUES = [float(f"{10 ** (i / 4):.4g}") for i in range(-8, 9)]
-
 # Ridge and lasso lines in the model-selection charts: palette slots 1 and 3
 # (orange is skipped because it means "loss" elsewhere on this tab).
 PENALTY_COLORS = {"Ridge (L2)": "#257de0", "Lasso (L1)": "#00b894"}
@@ -54,150 +26,63 @@ PENALTY_COLORS = {"Ridge (L2)": "#257de0", "Lasso (L1)": "#00b894"}
 st.set_page_config(page_title="NBA Dashboard", layout="wide")
 
 
-@st.cache_data
-def load_data(path=DATA_PATH):
-    """Load the NBA game data, one row per team per completed game.
-
-    There is no game ID in the file, so build one from the date and the two
-    teams in MATCHUP, sorted alphabetically. Both rows of a game get the
-    same id, whichever side of the matchup they are on.
-    """
-    df = pd.read_csv(path)
-    df["DATE"] = pd.to_datetime(df["DATE"], format="%m/%d/%Y")
-    pair = np.sort(
-        df["MATCHUP"].str.split(r"\s(?:vs\.|@)\s", regex=True, expand=True).to_numpy(),
-        axis=1,
-    )
-    df["game_id"] = (
-        df["DATE"].dt.strftime("%Y-%m-%d") + "_" + pair[:, 0] + "_" + pair[:, 1]
-    )
-    return df
+# Caching wrappers. The work happens in modeling.py; these keep Streamlit from
+# redoing it on every rerun, keyed on small arguments such as (penalty, C).
 
 
 @st.cache_data
-def split_by_game(df, seed=SEED):
-    """Split 60/20/20 on game_id, keeping both rows of a game together."""
-    ids = np.sort(df["game_id"].unique())
-    rng = np.random.default_rng(seed)
-    rng.shuffle(ids)
-    cut_train, cut_val = int(0.6 * len(ids)), int(0.8 * len(ids))
-    groups = {
-        "train": ids[:cut_train],
-        "validation": ids[cut_train:cut_val],
-        "test": ids[cut_val:],
-    }
-    return {name: df[df["game_id"].isin(ids_)] for name, ids_ in groups.items()}
+def load_data():
+    return modeling.load_data()
 
 
-def build_model(penalty, C):
-    """Scale numeric predictors, one-hot home_away, then logistic regression.
-
-    penalty is None, "l2" or "l1". scikit-learn 1.8 deprecated the `penalty`
-    argument, so the strength is set with l1_ratio (0 = ridge, 1 = lasso) and
-    an unpenalized fit is C=inf.
-    """
-    prep = ColumnTransformer([
-        ("num", StandardScaler(), NUMERIC_PREDICTORS),
-        ("cat", OneHotEncoder(drop="first"), CATEGORICAL_PREDICTORS),
-    ])
-    if penalty is None:
-        model = LogisticRegression(C=np.inf, max_iter=1000)
-    else:
-        model = LogisticRegression(
-            l1_ratio=1.0 if penalty == "l1" else 0.0,
-            C=C,
-            solver="liblinear" if penalty == "l1" else "lbfgs",
-            max_iter=1000,
-        )
-    return Pipeline([("prep", prep), ("model", model)])
+@st.cache_data
+def splits():
+    return modeling.split_by_game(load_data())
 
 
 @st.cache_resource
 def fit_model(penalty, C):
-    """Fit on the training split, cached on (penalty, C).
+    """Fitted pipeline, cached on (penalty, C).
 
     The decision threshold is applied to the probabilities afterwards, so
     moving the threshold slider reuses this fit instead of retraining.
     """
-    train = split_by_game(load_data())["train"]
-    return build_model(penalty, C).fit(train[PREDICTORS], train[TARGET])
+    return modeling.fit_logistic(splits()["train"], penalty, C)
 
 
 @st.cache_data
 def penalty_path():
-    """Validation AUC and log loss for ridge and lasso at every C on the slider."""
-    validation = split_by_game(load_data())["validation"]
-    rows = []
-    for penalty, name in [("l2", "Ridge (L2)"), ("l1", "Lasso (L1)")]:
-        for C in C_VALUES:
-            proba = fit_model(penalty, C).predict_proba(validation[PREDICTORS])[:, 1]
-            rows.append({
-                "Penalty": name,
-                "C": C,
-                "AUC": roc_auc_score(validation[TARGET], proba),
-                "Log loss": log_loss(validation[TARGET], proba),
-            })
-    return pd.DataFrame(rows)
+    return modeling.penalty_path(splits()["train"], splits()["validation"])
 
 
 def cluster_matrix(stats, standardize):
-    """The chosen stats for every team-game, raw or standardized.
-
-    Only box-score stats go in: W.L, PD and win are never offered, so the
-    clusters cannot be fit on the game result.
-    """
-    X = load_data()[list(stats)].to_numpy(dtype=float)
-    return StandardScaler().fit_transform(X) if standardize else X
+    return modeling.cluster_matrix(load_data(), stats, standardize)
 
 
 @st.cache_data
 def fit_clusters(stats, standardize, method, k):
-    """Group labels (0 to k-1) from K-means or Ward hierarchical clustering."""
-    X = cluster_matrix(stats, standardize)
-    if method == "K-means":
-        model = KMeans(n_clusters=k, n_init=10, random_state=SEED)
-    else:
-        model = AgglomerativeClustering(n_clusters=k, linkage="ward")
-    return model.fit_predict(X)
+    return modeling.fit_clusters(cluster_matrix(stats, standardize), method, k)
 
 
 @st.cache_data
 def kmeans_inertia(stats, standardize):
-    """K-means within-cluster sum of squares for K = 1 to 10, for the elbow plot."""
-    X = cluster_matrix(stats, standardize)
-    return pd.DataFrame({
-        "K": range(1, 11),
-        "inertia": [
-            KMeans(n_clusters=k, n_init=10, random_state=SEED).fit(X).inertia_
-            for k in range(1, 11)
-        ],
-    })
+    return modeling.kmeans_inertia(cluster_matrix(stats, standardize))
 
 
 @st.cache_data
 def silhouette_by_k(stats, standardize, method):
-    """Average silhouette score for K = 2 to 10 with the chosen method."""
-    X = cluster_matrix(stats, standardize)
-    return pd.DataFrame({
-        "K": range(2, 11),
-        "silhouette": [
-            silhouette_score(X, fit_clusters(stats, standardize, method, k))
-            for k in range(2, 11)
-        ],
-    })
+    return modeling.silhouette_by_k(cluster_matrix(stats, standardize), method)
 
 
 @st.cache_data
 def ward_dendrogram(stats, standardize):
-    """Ward merge tree, truncated to the last 20 merges, as plot coordinates."""
-    tree = linkage(cluster_matrix(stats, standardize), method="ward")
-    return dendrogram(tree, truncate_mode="lastp", p=20, no_plot=True)
+    return modeling.ward_dendrogram(cluster_matrix(stats, standardize))
 
 
 df = load_data()
 
-# PD and win encode the game result, so they are left out of the stat picker.
-STAT_COLS = [c for c in df.select_dtypes("number").columns if c not in ("PD", "win")]
+# W.L, PD and win encode the game result, so they are left out of the stat picker.
+STAT_COLS = modeling.stat_columns(df)
 
 st.title("NBA Dashboard")
 st.caption(
@@ -339,19 +224,14 @@ with tab_logistic:
         "give away the result."
     )
 
-    splits = split_by_game(df)
-    validation = splits["validation"]
+    parts = splits()
+    validation = parts["validation"]
 
     # Both rows of a game share a game_id, so no game can straddle two splits.
-    ids = {name: set(part["game_id"]) for name, part in splits.items()}
-    overlap = (
-        (ids["train"] & ids["validation"])
-        | (ids["train"] & ids["test"])
-        | (ids["validation"] & ids["test"])
-    )
+    overlap = modeling.split_overlap(parts)
     split_sizes = " / ".join(
         f"{len(part):,} rows ({part['game_id'].nunique():,} games) {name}"
-        for name, part in splits.items()
+        for name, part in parts.items()
     )
     if overlap:
         st.error(f"{len(overlap)} game_id(s) appear in more than one split.")
@@ -374,7 +254,7 @@ with tab_logistic:
     else:
         C = c2.select_slider(
             "C (inverse regularization strength)",
-            C_VALUES,
+            modeling.C_VALUES,
             value=1.0,
             help="Smaller C means stronger regularization.",
         )
@@ -393,7 +273,8 @@ with tab_logistic:
 
     y_true = validation[TARGET]
     y_proba = model.predict_proba(validation[PREDICTORS])[:, 1]
-    y_pred = (y_proba >= threshold).astype(int)
+    scores = modeling.probability_metrics(y_true, y_proba)
+    at_threshold = modeling.threshold_metrics(y_true, y_proba, threshold)
 
     st.subheader("Validation performance")
     st.caption(
@@ -402,14 +283,14 @@ with tab_logistic:
         "those same probabilities each time the threshold moves."
     )
     v1, v2 = st.columns(2)
-    v1.metric("Log loss", f"{log_loss(y_true, y_proba):.3f}")
-    v2.metric("AUC", f"{roc_auc_score(y_true, y_proba):.3f}")
+    v1.metric("Log loss", f"{scores['log_loss']:.3f}")
+    v2.metric("AUC", f"{scores['auc']:.3f}")
 
     t1, t2, t3, t4 = st.columns(4)
-    t1.metric("Balanced accuracy", f"{balanced_accuracy_score(y_true, y_pred):.1%}")
-    t2.metric("Precision", f"{precision_score(y_true, y_pred, zero_division=0):.1%}")
-    t3.metric("Recall", f"{recall_score(y_true, y_pred, zero_division=0):.1%}")
-    t4.metric("F1", f"{f1_score(y_true, y_pred, zero_division=0):.3f}")
+    t1.metric("Balanced accuracy", f"{at_threshold['balanced_accuracy']:.1%}")
+    t2.metric("Precision", f"{at_threshold['precision']:.1%}")
+    t3.metric("Recall", f"{at_threshold['recall']:.1%}")
+    t4.metric("F1", f"{at_threshold['f1']:.3f}")
 
     roc_col, hist_col = st.columns(2)
 
@@ -419,11 +300,9 @@ with tab_logistic:
             "Validation set. The curve does not depend on the threshold; the dot "
             "marks where the current threshold sits on it. Dashed line: random guessing."
         )
-        fpr, tpr, _ = roc_curve(y_true, y_proba)
-        is_win = (y_true == 1).to_numpy()
         roc = px.line(
-            x=fpr,
-            y=tpr,
+            x=scores["roc_fpr"],
+            y=scores["roc_tpr"],
             color_discrete_sequence=[RESULT_COLORS["W"]],
             labels={"x": "False positive rate", "y": "True positive rate"},
         )
@@ -431,8 +310,8 @@ with tab_logistic:
             type="line", x0=0, y0=0, x1=1, y1=1, line=dict(dash="dash", color="gray")
         )
         roc.add_scatter(
-            x=[y_pred[~is_win].mean()],
-            y=[y_pred[is_win].mean()],
+            x=[at_threshold["fpr"]],
+            y=[at_threshold["tpr"]],
             mode="markers",
             marker=dict(
                 size=12, color=RESULT_COLORS["W"], line=dict(width=2, color="white")
@@ -452,7 +331,7 @@ with tab_logistic:
         )
         probs = pd.DataFrame({
             "P(win)": y_proba,
-            "Actual": np.where(is_win, "Win", "Loss"),
+            "Actual": np.where(y_true == 1, "Win", "Loss"),
         })
         hist = px.histogram(
             probs,
@@ -475,13 +354,7 @@ with tab_logistic:
         "`home_away_home` is a 0/1 indicator, not standardized, so it is read "
         "as home versus away rather than per standard deviation."
     )
-    coefs = pd.DataFrame({
-        "feature": [
-            name.split("__", 1)[1]
-            for name in model.named_steps["prep"].get_feature_names_out()
-        ],
-        "coefficient": model.named_steps["model"].coef_[0],
-    })
+    coefs = modeling.coefficients(model)
     coefs["direction"] = np.where(
         coefs["coefficient"] >= 0, "Raises win odds", "Lowers win odds"
     )
@@ -504,7 +377,7 @@ with tab_logistic:
         f"Validation set at threshold {threshold:.2f}. "
         "Percentages are shares of each actual row."
     )
-    matrix = confusion_matrix(y_true, y_pred, labels=[1, 0])
+    matrix = at_threshold["confusion"]
     st.table(
         pd.DataFrame(
             [
@@ -570,12 +443,13 @@ with tab_cluster:
         scale_label = "standardized" if standardize else "raw"
         X = cluster_matrix(stats, standardize)
         labels = fit_clusters(stats, standardize, method, k)
-        groups = pd.Series(labels + 1).map(lambda g: f"Group {g}")
+        groups = modeling.group_names(labels)
         group_order = [f"Group {g}" for g in range(1, k + 1)]
+        silhouettes = silhouette_by_k(stats, standardize, method)
 
         st.metric(
             f"Silhouette score ({method})",
-            f"{silhouette_score(X, labels):.3f}",
+            f"{silhouettes.set_index('K').loc[k, 'silhouette']:.3f}",
             help="From -1 to 1. Higher means each team-game sits closer to its "
             "own group than to the next nearest one.",
         )
@@ -585,9 +459,7 @@ with tab_cluster:
 
         with left:
             st.subheader("Groups on the first two principal components")
-            pca = PCA(n_components=2).fit(X)
-            pcs = pca.transform(X)
-            share = pca.explained_variance_ratio_
+            pcs, share = modeling.pca_2d(X)
             st.caption(
                 f"PCA of the {len(stats)} chosen stats ({scale_label}). Together "
                 f"the two components explain {share.sum():.0%} of their variance."
@@ -619,14 +491,7 @@ with tab_cluster:
                 "Size, share of all team-games, and the mean of each chosen stat "
                 "in original units."
             )
-            profiles = (
-                df[list(stats)]
-                .assign(Group=groups)
-                .groupby("Group")
-                .agg(Size=("Group", "size"), **{s: (s, "mean") for s in stats})
-                .reindex(group_order)
-            )
-            profiles.insert(1, "Share", 100 * profiles["Size"] / profiles["Size"].sum())
+            profiles = modeling.group_profiles(df, stats, labels)
             st.dataframe(
                 profiles,
                 column_config={
@@ -640,8 +505,7 @@ with tab_cluster:
                 "Group mean minus the overall mean, in standard deviations of each "
                 "stat. Blue is above average, red below."
             )
-            everyone = df[list(stats)]
-            diffs = (profiles[list(stats)] - everyone.mean()) / everyone.std()
+            diffs = modeling.group_differences(df, stats, profiles)
             limit = diffs.abs().to_numpy().max()
             diff_heat = px.imshow(
                 diffs,
@@ -682,7 +546,7 @@ with tab_cluster:
                 "Higher suggests more distinct, compact groups."
             )
             sil_chart = px.line(
-                silhouette_by_k(stats, standardize, method),
+                silhouettes,
                 x="K",
                 y="silhouette",
                 markers=True,

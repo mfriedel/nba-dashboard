@@ -1,0 +1,3 @@
+# Local development only; Streamlit Cloud installs requirements.txt.
+-r requirements.txt
+pytest==9.2.0

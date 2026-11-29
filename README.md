@@ -27,6 +27,15 @@ Notes on the data:
 2. **Logistic Regression** — modeling win/loss from pre-outcome features.
 3. **Clustering** — unsupervised grouping of teams/games.
 
+## Files
+
+- `app.py` — the Streamlit app: widgets, layout, charts, and caching.
+- `modeling.py` — data loading, the game-level split, logistic regression,
+  metrics, and clustering. No Streamlit, so it can be tested on its own.
+- `tests/test_modeling.py` — pytest checks on `modeling.py`.
+- `requirements.txt` — pinned packages the app needs (what Streamlit Cloud installs).
+- `requirements-dev.txt` — adds pytest for local development.
+
 ## Running locally
 
 ```bash
@@ -38,6 +47,13 @@ Or with a plain virtual environment:
 ```bash
 pip install -r requirements.txt
 streamlit run app.py
+```
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
 ```
 
 ## Deployment
