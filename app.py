@@ -136,15 +136,18 @@ with tab_explore:
             m3.metric("Avg PTS", f"{scoped['PTS'].mean():.1f}")
             m4.metric("Avg FGP", f"{scoped['FGP'].mean():.1f}")
 
-            st.subheader("Points vs. field goal percentage")
+            st.subheader("Compare two stats")
+            s1, s2 = st.columns(2)
+            x_stat = s1.selectbox("X axis", STAT_COLS, index=STAT_COLS.index("FGP"))
+            y_stat = s2.selectbox("Y axis", STAT_COLS, index=STAT_COLS.index("PTS"))
             scatter = px.scatter(
                 scoped,
-                x="FGP",
-                y="PTS",
+                x=x_stat,
+                y=y_stat,
                 color="W.L",
                 color_discrete_map=RESULT_COLORS,
                 category_orders=RESULT_ORDER,
-                labels={"FGP": "Field goal %", "PTS": "Points", "W.L": "Result"},
+                labels={"W.L": "Result"},
                 hover_data=["TEAM", "MATCHUP"],
             )
             scatter.update_traces(
