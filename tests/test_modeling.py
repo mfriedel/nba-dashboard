@@ -91,6 +91,14 @@ def test_lasso_drops_predictors_at_strong_penalty(splits):
     assert (ridge["coefficient"] != 0).all()
 
 
+def test_lasso_fit_is_reproducible(splits):
+    first, second = (
+        modeling.coefficients(modeling.fit_logistic(splits["train"], "l1", 0.01))
+        for _ in range(2)
+    )
+    assert first.equals(second)
+
+
 def test_coefficients_cover_every_predictor(ridge_proba):
     model, _ = ridge_proba
     features = set(modeling.coefficients(model)["feature"])

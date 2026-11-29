@@ -118,6 +118,8 @@ def build_model(penalty, C):
             C=C,
             solver="liblinear" if penalty == "l1" else "lbfgs",
             max_iter=1000,
+            # liblinear (lasso) uses randomness; seed it so results repeat.
+            random_state=SEED,
         )
     return Pipeline([("prep", prep), ("model", model)])
 
