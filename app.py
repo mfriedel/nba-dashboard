@@ -7,7 +7,10 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     balanced_accuracy_score,
     confusion_matrix,
+    f1_score,
     log_loss,
+    precision_score,
+    recall_score,
     roc_auc_score,
 )
 from sklearn.pipeline import Pipeline
@@ -89,6 +92,17 @@ def build_model(penalty, C):
             max_iter=1000,
         )
     return Pipeline([("prep", prep), ("model", model)])
+
+
+@st.cache_resource
+def fit_model(penalty, C):
+    """Fit on the training split, cached on (penalty, C).
+
+    The decision threshold is applied to the probabilities afterwards, so
+    moving the threshold slider reuses this fit instead of retraining.
+    """
+    train = split_by_game(load_data())["train"]
+    return build_model(penalty, C).fit(train[PREDICTORS], train[TARGET])
 
 
 df = load_data()
@@ -232,7 +246,7 @@ with tab_logistic:
     )
 
     splits = split_by_game(df)
-    train, validation = splits["train"], splits["validation"]
+    validation = splits["validation"]
 
     # Both rows of a game share a game_id, so no game can straddle two splits.
     ids = {name: set(part["game_id"]) for name, part in splits.items()}
@@ -273,18 +287,37 @@ with tab_logistic:
             help="Smaller C means stronger regularization.",
         )
 
-    model = build_model(penalty, C)
-    model.fit(train[PREDICTORS], train[TARGET])
+    threshold = st.slider(
+        "Decision threshold",
+        0.10,
+        0.90,
+        0.50,
+        0.05,
+        help="Call it a win when the predicted probability is at least this. "
+        "Changing it relabels the same probabilities; it does not refit.",
+    )
+
+    model = fit_model(penalty, C)
 
     y_true = validation[TARGET]
-    y_pred = model.predict(validation[PREDICTORS])
     y_proba = model.predict_proba(validation[PREDICTORS])[:, 1]
+    y_pred = (y_proba >= threshold).astype(int)
 
     st.subheader("Validation performance")
-    v1, v2, v3 = st.columns(3)
+    st.caption(
+        "Log loss and AUC score the probabilities themselves, so the threshold "
+        "leaves them untouched. The four metrics below it are relabelled from "
+        "those same probabilities each time the threshold moves."
+    )
+    v1, v2 = st.columns(2)
     v1.metric("Log loss", f"{log_loss(y_true, y_proba):.3f}")
-    v2.metric("Balanced accuracy", f"{balanced_accuracy_score(y_true, y_pred):.1%}")
-    v3.metric("AUC", f"{roc_auc_score(y_true, y_proba):.3f}")
+    v2.metric("AUC", f"{roc_auc_score(y_true, y_proba):.3f}")
+
+    t1, t2, t3, t4 = st.columns(4)
+    t1.metric("Balanced accuracy", f"{balanced_accuracy_score(y_true, y_pred):.1%}")
+    t2.metric("Precision", f"{precision_score(y_true, y_pred, zero_division=0):.1%}")
+    t3.metric("Recall", f"{recall_score(y_true, y_pred, zero_division=0):.1%}")
+    t4.metric("F1", f"{f1_score(y_true, y_pred, zero_division=0):.3f}")
 
     st.subheader("Standardized coefficients")
     st.caption(
@@ -318,7 +351,10 @@ with tab_logistic:
     st.plotly_chart(coef_chart)
 
     st.subheader("Confusion matrix")
-    st.caption("Validation set. Percentages are shares of each actual row.")
+    st.caption(
+        f"Validation set at threshold {threshold:.2f}. "
+        "Percentages are shares of each actual row."
+    )
     matrix = confusion_matrix(y_true, y_pred, labels=[1, 0])
     st.table(
         pd.DataFrame(
