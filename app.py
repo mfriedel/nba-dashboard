@@ -1,6 +1,17 @@
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from sklearn.compose import ColumnTransformer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    balanced_accuracy_score,
+    confusion_matrix,
+    log_loss,
+    roc_auc_score,
+)
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 DATA_PATH = "data/nba.csv"
 
@@ -8,15 +19,73 @@ DATA_PATH = "data/nba.csv"
 RESULT_COLORS = {"W": "#257de0", "L": "#f47230"}
 RESULT_ORDER = {"W.L": ["W", "L"]}
 
+NUMERIC_PREDICTORS = [
+    "MIN", "PTS", "FGP", "TPP", "FTP", "REB", "AST", "STL", "BLK", "TOV", "PF",
+]
+CATEGORICAL_PREDICTORS = ["home_away"]
+PREDICTORS = NUMERIC_PREDICTORS + CATEGORICAL_PREDICTORS
+TARGET = "win"
+SEED = 42
+
 st.set_page_config(page_title="NBA Dashboard", layout="wide")
 
 
 @st.cache_data
 def load_data(path=DATA_PATH):
-    """Load the NBA game data, one row per team per completed game."""
+    """Load the NBA game data, one row per team per completed game.
+
+    There is no game ID in the file, so build one from the date and the two
+    teams in MATCHUP, sorted alphabetically. Both rows of a game get the
+    same id, whichever side of the matchup they are on.
+    """
     df = pd.read_csv(path)
     df["DATE"] = pd.to_datetime(df["DATE"], format="%m/%d/%Y")
+    pair = np.sort(
+        df["MATCHUP"].str.split(r"\s(?:vs\.|@)\s", regex=True, expand=True).to_numpy(),
+        axis=1,
+    )
+    df["game_id"] = (
+        df["DATE"].dt.strftime("%Y-%m-%d") + "_" + pair[:, 0] + "_" + pair[:, 1]
+    )
     return df
+
+
+@st.cache_data
+def split_by_game(df, seed=SEED):
+    """Split 60/20/20 on game_id, keeping both rows of a game together."""
+    ids = np.sort(df["game_id"].unique())
+    rng = np.random.default_rng(seed)
+    rng.shuffle(ids)
+    cut_train, cut_val = int(0.6 * len(ids)), int(0.8 * len(ids))
+    groups = {
+        "train": ids[:cut_train],
+        "validation": ids[cut_train:cut_val],
+        "test": ids[cut_val:],
+    }
+    return {name: df[df["game_id"].isin(ids_)] for name, ids_ in groups.items()}
+
+
+def build_model(penalty, C):
+    """Scale numeric predictors, one-hot home_away, then logistic regression.
+
+    penalty is None, "l2" or "l1". scikit-learn 1.8 deprecated the `penalty`
+    argument, so the strength is set with l1_ratio (0 = ridge, 1 = lasso) and
+    an unpenalized fit is C=inf.
+    """
+    prep = ColumnTransformer([
+        ("num", StandardScaler(), NUMERIC_PREDICTORS),
+        ("cat", OneHotEncoder(drop="first"), CATEGORICAL_PREDICTORS),
+    ])
+    if penalty is None:
+        model = LogisticRegression(C=np.inf, max_iter=1000)
+    else:
+        model = LogisticRegression(
+            l1_ratio=1.0 if penalty == "l1" else 0.0,
+            C=C,
+            solver="liblinear" if penalty == "l1" else "lbfgs",
+            max_iter=1000,
+        )
+    return Pipeline([("prep", prep), ("model", model)])
 
 
 df = load_data()
@@ -99,7 +168,110 @@ with tab_explore:
 
 with tab_logistic:
     st.header("Logistic Regression")
-    st.write("Placeholder: logistic regression model goes here.")
+    st.caption(
+        "Predicting `win` from box-score stats. W.L and PD are excluded: they "
+        "give away the result."
+    )
+
+    splits = split_by_game(df)
+    train, validation = splits["train"], splits["validation"]
+
+    # Both rows of a game share a game_id, so no game can straddle two splits.
+    ids = {name: set(part["game_id"]) for name, part in splits.items()}
+    overlap = (
+        (ids["train"] & ids["validation"])
+        | (ids["train"] & ids["test"])
+        | (ids["validation"] & ids["test"])
+    )
+    split_sizes = " / ".join(
+        f"{len(part):,} rows ({part['game_id'].nunique():,} games) {name}"
+        for name, part in splits.items()
+    )
+    if overlap:
+        st.error(f"{len(overlap)} game_id(s) appear in more than one split.")
+    else:
+        st.caption(
+            f"Split by game_id, seed {SEED}: {split_sizes}. "
+            "No game_id appears in more than one split. "
+            "The test set is held out and never scored here."
+        )
+
+    c1, c2 = st.columns(2)
+    choice = c1.radio(
+        "Penalty", ["Unpenalized", "L2 (ridge)", "L1 (lasso)"], horizontal=True
+    )
+    penalty = {"Unpenalized": None, "L2 (ridge)": "l2", "L1 (lasso)": "l1"}[choice]
+
+    if penalty is None:
+        C = 1.0
+        c2.caption("C does not apply without a penalty.")
+    else:
+        # Log-spaced from 0.01 to 100, so each step is a constant ratio.
+        c_values = [float(f"{10 ** (i / 4):.4g}") for i in range(-8, 9)]
+        C = c2.select_slider(
+            "C (inverse regularization strength)",
+            c_values,
+            value=1.0,
+            help="Smaller C means stronger regularization.",
+        )
+
+    model = build_model(penalty, C)
+    model.fit(train[PREDICTORS], train[TARGET])
+
+    y_true = validation[TARGET]
+    y_pred = model.predict(validation[PREDICTORS])
+    y_proba = model.predict_proba(validation[PREDICTORS])[:, 1]
+
+    st.subheader("Validation performance")
+    v1, v2, v3 = st.columns(3)
+    v1.metric("Log loss", f"{log_loss(y_true, y_proba):.3f}")
+    v2.metric("Balanced accuracy", f"{balanced_accuracy_score(y_true, y_pred):.1%}")
+    v3.metric("AUC", f"{roc_auc_score(y_true, y_proba):.3f}")
+
+    st.subheader("Standardized coefficients")
+    st.caption(
+        "Numeric predictors are standardized, so these are comparable in size: "
+        "each is the change in log-odds per one standard deviation. "
+        "`home_away_home` is a 0/1 indicator, not standardized, so it is read "
+        "as home versus away rather than per standard deviation."
+    )
+    coefs = pd.DataFrame({
+        "feature": [
+            name.split("__", 1)[1]
+            for name in model.named_steps["prep"].get_feature_names_out()
+        ],
+        "coefficient": model.named_steps["model"].coef_[0],
+    })
+    coefs["direction"] = np.where(
+        coefs["coefficient"] >= 0, "Raises win odds", "Lowers win odds"
+    )
+    coef_chart = px.bar(
+        coefs.sort_values("coefficient"),
+        x="coefficient",
+        y="feature",
+        orientation="h",
+        color="direction",
+        color_discrete_map={
+            "Raises win odds": RESULT_COLORS["W"],
+            "Lowers win odds": RESULT_COLORS["L"],
+        },
+        labels={"coefficient": "Standardized coefficient", "feature": ""},
+    )
+    st.plotly_chart(coef_chart)
+
+    st.subheader("Confusion matrix")
+    st.caption("Validation set. Percentages are shares of each actual row.")
+    matrix = confusion_matrix(y_true, y_pred, labels=[1, 0])
+    st.table(
+        pd.DataFrame(
+            [
+                [f"{count:,} ({count / row.sum():.1%})" for count in row]
+                for row in matrix
+            ],
+            index=["Actual Win", "Actual Loss"],
+            columns=["Predicted Win", "Predicted Loss"],
+        )
+    )
 
 with tab_cluster:
     st.header("Clustering")
