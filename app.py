@@ -16,6 +16,7 @@ from sklearn.metrics import (
     precision_score,
     recall_score,
     roc_auc_score,
+    roc_curve,
     silhouette_score,
 )
 from sklearn.pipeline import Pipeline
@@ -42,6 +43,13 @@ CATEGORICAL_PREDICTORS = ["home_away"]
 PREDICTORS = NUMERIC_PREDICTORS + CATEGORICAL_PREDICTORS
 TARGET = "win"
 SEED = 42
+
+# Log-spaced C from 0.01 to 100, so each step is a constant ratio.
+C_VALUES = [float(f"{10 ** (i / 4):.4g}") for i in range(-8, 9)]
+
+# Ridge and lasso lines in the model-selection charts: palette slots 1 and 3
+# (orange is skipped because it means "loss" elsewhere on this tab).
+PENALTY_COLORS = {"Ridge (L2)": "#257de0", "Lasso (L1)": "#00b894"}
 
 st.set_page_config(page_title="NBA Dashboard", layout="wide")
 
@@ -115,6 +123,23 @@ def fit_model(penalty, C):
     return build_model(penalty, C).fit(train[PREDICTORS], train[TARGET])
 
 
+@st.cache_data
+def penalty_path():
+    """Validation AUC and log loss for ridge and lasso at every C on the slider."""
+    validation = split_by_game(load_data())["validation"]
+    rows = []
+    for penalty, name in [("l2", "Ridge (L2)"), ("l1", "Lasso (L1)")]:
+        for C in C_VALUES:
+            proba = fit_model(penalty, C).predict_proba(validation[PREDICTORS])[:, 1]
+            rows.append({
+                "Penalty": name,
+                "C": C,
+                "AUC": roc_auc_score(validation[TARGET], proba),
+                "Log loss": log_loss(validation[TARGET], proba),
+            })
+    return pd.DataFrame(rows)
+
+
 def cluster_matrix(stats, standardize):
     """The chosen stats for every team-game, raw or standardized.
 
@@ -150,6 +175,19 @@ def kmeans_inertia(stats, standardize):
 
 
 @st.cache_data
+def silhouette_by_k(stats, standardize, method):
+    """Average silhouette score for K = 2 to 10 with the chosen method."""
+    X = cluster_matrix(stats, standardize)
+    return pd.DataFrame({
+        "K": range(2, 11),
+        "silhouette": [
+            silhouette_score(X, fit_clusters(stats, standardize, method, k))
+            for k in range(2, 11)
+        ],
+    })
+
+
+@st.cache_data
 def ward_dendrogram(stats, standardize):
     """Ward merge tree, truncated to the last 20 merges, as plot coordinates."""
     tree = linkage(cluster_matrix(stats, standardize), method="ward")
@@ -160,7 +198,6 @@ df = load_data()
 
 # PD and win encode the game result, so they are left out of the stat picker.
 STAT_COLS = [c for c in df.select_dtypes("number").columns if c not in ("PD", "win")]
-NUMERIC_COLS = list(df.select_dtypes("number").columns)
 
 st.title("NBA Dashboard")
 st.caption(
@@ -203,7 +240,11 @@ with tab_explore:
             )
         else:
             m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Games", f"{len(scoped):,}", help="One row per team per game")
+            m1.metric(
+                "Games",
+                f"{scoped['game_id'].nunique():,}",
+                help="Distinct games. Each game has two team rows, but counts once.",
+            )
             m2.metric("Win %", f"{scoped['win'].mean():.1%}")
             m3.metric("Avg PTS", f"{scoped['PTS'].mean():.1f}")
             m4.metric("Avg FGP", f"{scoped['FGP'].mean():.1f}")
@@ -245,6 +286,7 @@ with tab_explore:
                 category_orders=RESULT_ORDER,
                 labels={"W.L": "Result"},
             )
+            box.update_traces(boxmean=True)  # dashed line at the mean
             st.plotly_chart(box)
 
         bottom_left, bottom_right = st.columns(2)
@@ -270,17 +312,18 @@ with tab_explore:
                 hover_data=["games"],
                 labels={"win_rate": "Win rate", "TEAM": ""},
             )
-            bars.update_xaxes(tickformat=".0%")
+            bars.update_traces(
+                texttemplate="%{x:.1%}", textposition="outside", cliponaxis=False
+            )
+            # Room past 100% so a label on a full-length bar still fits.
+            bars.update_xaxes(tickformat=".0%", range=[0, 1.12], dtick=0.2)
             st.plotly_chart(bars)
 
         with bottom_right:
             st.subheader("Correlation matrix")
-            st.caption(
-                "All numeric variables. PD and win encode the result, so their "
-                "correlations are definitional — never use them as predictors."
-            )
+            st.caption("The 11 numeric predictors used by the logistic model.")
             heat = px.imshow(
-                base[NUMERIC_COLS].corr(),
+                base[NUMERIC_PREDICTORS].corr(),
                 zmin=-1,
                 zmax=1,
                 aspect="auto",
@@ -329,11 +372,9 @@ with tab_logistic:
         C = 1.0
         c2.caption("C does not apply without a penalty.")
     else:
-        # Log-spaced from 0.01 to 100, so each step is a constant ratio.
-        c_values = [float(f"{10 ** (i / 4):.4g}") for i in range(-8, 9)]
         C = c2.select_slider(
             "C (inverse regularization strength)",
-            c_values,
+            C_VALUES,
             value=1.0,
             help="Smaller C means stronger regularization.",
         )
@@ -369,6 +410,63 @@ with tab_logistic:
     t2.metric("Precision", f"{precision_score(y_true, y_pred, zero_division=0):.1%}")
     t3.metric("Recall", f"{recall_score(y_true, y_pred, zero_division=0):.1%}")
     t4.metric("F1", f"{f1_score(y_true, y_pred, zero_division=0):.3f}")
+
+    roc_col, hist_col = st.columns(2)
+
+    with roc_col:
+        st.subheader("ROC curve")
+        st.caption(
+            "Validation set. The curve does not depend on the threshold; the dot "
+            "marks where the current threshold sits on it. Dashed line: random guessing."
+        )
+        fpr, tpr, _ = roc_curve(y_true, y_proba)
+        is_win = (y_true == 1).to_numpy()
+        roc = px.line(
+            x=fpr,
+            y=tpr,
+            color_discrete_sequence=[RESULT_COLORS["W"]],
+            labels={"x": "False positive rate", "y": "True positive rate"},
+        )
+        roc.add_shape(
+            type="line", x0=0, y0=0, x1=1, y1=1, line=dict(dash="dash", color="gray")
+        )
+        roc.add_scatter(
+            x=[y_pred[~is_win].mean()],
+            y=[y_pred[is_win].mean()],
+            mode="markers",
+            marker=dict(
+                size=12, color=RESULT_COLORS["W"], line=dict(width=2, color="white")
+            ),
+            name=f"Threshold {threshold:.2f}",
+            showlegend=False,
+        )
+        roc.update_xaxes(range=[0, 1])
+        roc.update_yaxes(range=[0, 1.02])
+        st.plotly_chart(roc)
+
+    with hist_col:
+        st.subheader("Predicted win probabilities")
+        st.caption(
+            "Validation set, split by the actual result. The dashed line is the "
+            "threshold: everything to its right is predicted a win."
+        )
+        probs = pd.DataFrame({
+            "P(win)": y_proba,
+            "Actual": np.where(is_win, "Win", "Loss"),
+        })
+        hist = px.histogram(
+            probs,
+            x="P(win)",
+            color="Actual",
+            barmode="overlay",
+            color_discrete_map={"Win": RESULT_COLORS["W"], "Loss": RESULT_COLORS["L"]},
+            category_orders={"Actual": ["Win", "Loss"]},
+            labels={"P(win)": "Predicted probability of a win"},
+        )
+        hist.update_traces(xbins=dict(start=0, end=1, size=0.05), opacity=0.6)
+        hist.update_yaxes(title="Team-games")
+        hist.add_vline(x=threshold, line_dash="dash", line_color="gray")
+        st.plotly_chart(hist)
 
     st.subheader("Standardized coefficients")
     st.caption(
@@ -417,6 +515,29 @@ with tab_logistic:
             columns=["Predicted Win", "Predicted Loss"],
         )
     )
+
+    st.subheader("Model selection: penalty strength")
+    st.caption(
+        "Validation AUC and log loss for ridge and lasso at every C on the slider. "
+        "Higher AUC and lower log loss are better. The dotted line marks the "
+        "current C when a penalty is selected. The test set stays held out."
+    )
+    path = penalty_path()
+    auc_col, loss_col = st.columns(2)
+    for col, metric in [(auc_col, "AUC"), (loss_col, "Log loss")]:
+        chart = px.line(
+            path,
+            x="C",
+            y=metric,
+            color="Penalty",
+            markers=True,
+            log_x=True,
+            color_discrete_map=PENALTY_COLORS,
+            labels={"C": "C (larger = weaker regularization)"},
+        )
+        if penalty is not None:
+            chart.add_vline(x=C, line_dash="dot", line_color="gray")
+        col.plotly_chart(chart)
 
 with tab_cluster:
     st.header("Clustering")
@@ -494,7 +615,10 @@ with tab_cluster:
 
         with right:
             st.subheader("Group profiles")
-            st.caption("Size and the mean of each chosen stat, in original units.")
+            st.caption(
+                "Size, share of all team-games, and the mean of each chosen stat "
+                "in original units."
+            )
             profiles = (
                 df[list(stats)]
                 .assign(Group=groups)
@@ -502,16 +626,38 @@ with tab_cluster:
                 .agg(Size=("Group", "size"), **{s: (s, "mean") for s in stats})
                 .reindex(group_order)
             )
+            profiles.insert(1, "Share", 100 * profiles["Size"] / profiles["Size"].sum())
             st.dataframe(
                 profiles,
                 column_config={
-                    s: st.column_config.NumberColumn(format="%.1f") for s in stats
+                    "Share": st.column_config.NumberColumn(format="%.1f%%"),
+                    **{s: st.column_config.NumberColumn(format="%.1f") for s in stats},
                 },
             )
 
-        bottom_left, bottom_right = st.columns(2)
+            st.subheader("What makes each group different?")
+            st.caption(
+                "Group mean minus the overall mean, in standard deviations of each "
+                "stat. Blue is above average, red below."
+            )
+            everyone = df[list(stats)]
+            diffs = (profiles[list(stats)] - everyone.mean()) / everyone.std()
+            limit = diffs.abs().to_numpy().max()
+            diff_heat = px.imshow(
+                diffs,
+                zmin=-limit,
+                zmax=limit,
+                aspect="auto",
+                text_auto=".2f",
+                color_continuous_scale=CORR_SCALE,
+                labels={"color": "SDs from mean", "x": "", "y": ""},
+            )
+            diff_heat.update_layout(height=300)
+            st.plotly_chart(diff_heat)
 
-        with bottom_left:
+        elbow_col, sil_col = st.columns(2)
+
+        with elbow_col:
             st.subheader("Elbow plot (K-means)")
             st.caption(
                 "Within-group sum of squares for K = 1 to 10. A bend suggests "
@@ -529,30 +675,47 @@ with tab_cluster:
             elbow.update_xaxes(dtick=1)
             st.plotly_chart(elbow)
 
-        with bottom_right:
-            st.subheader("Ward dendrogram (last 20 merges)")
+        with sil_col:
+            st.subheader(f"Silhouette score by K ({method})")
             st.caption(
-                "Each leaf is a branch of team-games; the number in parentheses "
-                "is how many it holds. Taller joins are less similar groups."
+                "Average silhouette for K = 2 to 10 (it is undefined for K = 1). "
+                "Higher suggests more distinct, compact groups."
             )
-            tree = ward_dendrogram(stats, standardize)
-            dendro = go.Figure()
-            for xs, ys in zip(tree["icoord"], tree["dcoord"]):
-                dendro.add_trace(
-                    go.Scatter(
-                        x=xs,
-                        y=ys,
-                        mode="lines",
-                        line=dict(color=CLUSTER_COLORS[0], width=2),
-                        hoverinfo="skip",
-                        showlegend=False,
-                    )
+            sil_chart = px.line(
+                silhouette_by_k(stats, standardize, method),
+                x="K",
+                y="silhouette",
+                markers=True,
+                color_discrete_sequence=[CLUSTER_COLORS[0]],
+                labels={"silhouette": "Silhouette score"},
+            )
+            sil_chart.add_vline(x=k, line_dash="dot", line_color="gray")
+            sil_chart.update_xaxes(dtick=1, range=[0.5, 10.5])
+            st.plotly_chart(sil_chart)
+
+        st.subheader("Ward dendrogram (last 20 merges)")
+        st.caption(
+            "Each leaf is a branch of team-games; the number in parentheses "
+            "is how many it holds. Taller joins are less similar groups."
+        )
+        tree = ward_dendrogram(stats, standardize)
+        dendro = go.Figure()
+        for xs, ys in zip(tree["icoord"], tree["dcoord"]):
+            dendro.add_trace(
+                go.Scatter(
+                    x=xs,
+                    y=ys,
+                    mode="lines",
+                    line=dict(color=CLUSTER_COLORS[0], width=2),
+                    hoverinfo="skip",
+                    showlegend=False,
                 )
-            dendro.update_xaxes(
-                tickvals=[5 + 10 * i for i in range(len(tree["ivl"]))],
-                ticktext=tree["ivl"],
             )
-            dendro.update_yaxes(title="Merge distance (Ward)")
-            # Match Plotly Express's top margin so this lines up with the elbow plot.
-            dendro.update_layout(margin=dict(t=60))
-            st.plotly_chart(dendro)
+        dendro.update_xaxes(
+            tickvals=[5 + 10 * i for i in range(len(tree["ivl"]))],
+            ticktext=tree["ivl"],
+        )
+        dendro.update_yaxes(title="Merge distance (Ward)")
+        # Match Plotly Express's top margin, like the other charts on this tab.
+        dendro.update_layout(margin=dict(t=60))
+        st.plotly_chart(dendro)
