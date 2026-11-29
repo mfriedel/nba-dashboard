@@ -147,6 +147,7 @@ with tab_explore:
 
         with top_left:
             st.subheader("Compare two stats")
+            st.caption("Follows every filter, the result filter included.")
             s1, s2 = st.columns(2)
             x_stat = s1.selectbox("X axis", STAT_COLS, index=STAT_COLS.index("FGP"))
             y_stat = s2.selectbox("Y axis", STAT_COLS, index=STAT_COLS.index("PTS"))
