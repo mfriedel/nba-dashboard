@@ -502,7 +502,12 @@ with tab_cluster:
                 .agg(Size=("Group", "size"), **{s: (s, "mean") for s in stats})
                 .reindex(group_order)
             )
-            st.dataframe(profiles.round(1))
+            st.dataframe(
+                profiles,
+                column_config={
+                    s: st.column_config.NumberColumn(format="%.1f") for s in stats
+                },
+            )
 
         bottom_left, bottom_right = st.columns(2)
 
@@ -548,4 +553,6 @@ with tab_cluster:
                 ticktext=tree["ivl"],
             )
             dendro.update_yaxes(title="Merge distance (Ward)")
+            # Match Plotly Express's top margin so this lines up with the elbow plot.
+            dendro.update_layout(margin=dict(t=60))
             st.plotly_chart(dendro)
