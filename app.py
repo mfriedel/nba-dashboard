@@ -19,6 +19,9 @@ DATA_PATH = "data/nba.csv"
 RESULT_COLORS = {"W": "#257de0", "L": "#f47230"}
 RESULT_ORDER = {"W.L": ["W", "L"]}
 
+# Diverging scale for correlations: red (negative) -> gray 0 -> blue (positive).
+CORR_SCALE = [(0.0, "#ec4647"), (0.5, "#efefef"), (1.0, "#257de0")]
+
 NUMERIC_PREDICTORS = [
     "MIN", "PTS", "FGP", "TPP", "FTP", "REB", "AST", "STL", "BLK", "TOV", "PF",
 ]
@@ -92,6 +95,7 @@ df = load_data()
 
 # PD and win encode the game result, so they are left out of the stat picker.
 STAT_COLS = [c for c in df.select_dtypes("number").columns if c not in ("PD", "win")]
+NUMERIC_COLS = list(df.select_dtypes("number").columns)
 
 st.title("NBA Dashboard")
 st.caption(
@@ -128,7 +132,10 @@ with tab_explore:
         st.warning("No games match these filters.")
     else:
         if scoped.empty:
-            st.warning("No games match the result filter.")
+            st.warning(
+                "No games match the result filter, so the cards and scatter are "
+                "empty. The charts below still show the whole selection."
+            )
         else:
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("Games", f"{len(scoped):,}", help="One row per team per game")
@@ -136,38 +143,85 @@ with tab_explore:
             m3.metric("Avg PTS", f"{scoped['PTS'].mean():.1f}")
             m4.metric("Avg FGP", f"{scoped['FGP'].mean():.1f}")
 
+        top_left, top_right = st.columns(2)
+
+        with top_left:
             st.subheader("Compare two stats")
             s1, s2 = st.columns(2)
             x_stat = s1.selectbox("X axis", STAT_COLS, index=STAT_COLS.index("FGP"))
             y_stat = s2.selectbox("Y axis", STAT_COLS, index=STAT_COLS.index("PTS"))
-            scatter = px.scatter(
-                scoped,
-                x=x_stat,
-                y=y_stat,
+            if not scoped.empty:
+                scatter = px.scatter(
+                    scoped,
+                    x=x_stat,
+                    y=y_stat,
+                    color="W.L",
+                    color_discrete_map=RESULT_COLORS,
+                    category_orders=RESULT_ORDER,
+                    labels={"W.L": "Result"},
+                    hover_data=["TEAM", "MATCHUP"],
+                )
+                scatter.update_traces(
+                    marker=dict(size=8, opacity=0.6, line=dict(width=0.5, color="white"))
+                )
+                st.plotly_chart(scatter)
+
+        with top_right:
+            st.subheader("Stat distribution by result")
+            st.caption("Always shows wins and losses, whatever the result filter is set to.")
+            stat = st.selectbox("Stat", STAT_COLS, index=STAT_COLS.index("PTS"))
+            box = px.box(
+                base,
+                x="W.L",
+                y=stat,
                 color="W.L",
                 color_discrete_map=RESULT_COLORS,
                 category_orders=RESULT_ORDER,
                 labels={"W.L": "Result"},
-                hover_data=["TEAM", "MATCHUP"],
             )
-            scatter.update_traces(
-                marker=dict(size=8, opacity=0.6, line=dict(width=0.5, color="white"))
-            )
-            st.plotly_chart(scatter)
+            st.plotly_chart(box)
 
-        st.subheader("Stat distribution by result")
-        st.caption("Always shows wins and losses, whatever the result filter is set to.")
-        stat = st.selectbox("Stat", STAT_COLS, index=STAT_COLS.index("PTS"))
-        box = px.box(
-            base,
-            x="W.L",
-            y=stat,
-            color="W.L",
-            color_discrete_map=RESULT_COLORS,
-            category_orders=RESULT_ORDER,
-            labels={"W.L": "Result"},
-        )
-        st.plotly_chart(box)
+        bottom_left, bottom_right = st.columns(2)
+
+        with bottom_left:
+            st.subheader("Top teams by win rate")
+            st.caption(
+                "Ignores the result filter: a win rate needs both wins and losses."
+            )
+            records = (
+                base.groupby("TEAM")
+                .agg(games=("win", "size"), win_rate=("win", "mean"))
+                .nlargest(12, "win_rate")
+                .sort_values("win_rate")
+                .reset_index()
+            )
+            bars = px.bar(
+                records,
+                x="win_rate",
+                y="TEAM",
+                orientation="h",
+                color_discrete_sequence=[RESULT_COLORS["W"]],
+                hover_data=["games"],
+                labels={"win_rate": "Win rate", "TEAM": ""},
+            )
+            bars.update_xaxes(tickformat=".0%")
+            st.plotly_chart(bars)
+
+        with bottom_right:
+            st.subheader("Correlation matrix")
+            st.caption(
+                "All numeric variables. PD and win encode the result, so their "
+                "correlations are definitional — never use them as predictors."
+            )
+            heat = px.imshow(
+                base[NUMERIC_COLS].corr(),
+                zmin=-1,
+                zmax=1,
+                aspect="auto",
+                color_continuous_scale=CORR_SCALE,
+                labels={"color": "Correlation"},
+            )
+            st.plotly_chart(heat)
 
 with tab_logistic:
     st.header("Logistic Regression")
