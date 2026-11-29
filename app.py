@@ -110,8 +110,8 @@ with tab_explore:
     teams = c1.multiselect(
         "Teams", sorted(df["TEAM"].unique()), help="Leave empty to include all teams"
     )
-    location = c2.radio("Location", ["All", "home", "away"], horizontal=True)
-    result = c3.radio("Result", ["All", "W", "L"], horizontal=True)
+    location = c2.selectbox("Location", ["All", "home", "away"])
+    result = c3.selectbox("Result", ["All", "W", "L"])
 
     # Team and location filters apply to everything on this tab.
     base = df
